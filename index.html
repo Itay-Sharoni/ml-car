@@ -13,7 +13,7 @@
   <!-- left: every tunable -->
   <aside class="panel left" id="left">
     <header class="brand">
-      <div class="logo">ML<span>·</span>CAR <small>v1.7</small></div>
+      <div class="logo">ML<span>·</span>CAR <small>v1.8</small></div>
       <p>Cars with tiny neural-network brains learn to drive by evolution. Tune anything, any time.</p>
     </header>
     <div id="controls"></div>
@@ -63,7 +63,7 @@
     <section class="card">
       <h3>Race time <small>best finisher per generation</small></h3>
       <canvas id="times" class="viz" style="height:100px"></canvas>
-      <p class="hint">Lower is better. <i class="dot fin"></i> best time <i class="dot dash"></i> par: an ideal driver on the centre line</p>
+      <p class="hint">Lower is better. <i class="dot fin"></i> best time <i class="dot dash"></i> par: an ideal driver on the centre line. The gold line on the map is the fastest-lap racing line.</p>
     </section>
 
     <section class="card">
@@ -78,7 +78,9 @@
     <label class="speed">Speed <input id="speed" type="range" min="1" max="40" step="1" value="2" /><b id="speedV">2×</b></label>
     <button id="bSkip" title="End this generation now and breed the next">Next gen</button>
     <button id="bTrack" title="Generate a brand-new random road">New track</button>
-    <button id="bReset" title="Forget everything and start from random brains">Reset brains</button>
+    <button id="bReset" title="New random brains. Keeps your settings and saves them.">Reset brains</button>
+    <button id="bFresh" title="Wipe the save, restore every default, and start from random brains">Reset all</button>
+    <button id="bHeadless" title="Train as fast as possible, drawing the 3D view only now and then">Headless</button>
     <button id="bSolo" class="gold" title="Pause training and send out only the best car so far for a timed run">Run champion</button>
     <span class="sep"></span>
     <div class="seg" id="cams">
@@ -112,7 +114,7 @@
       <h1>Watch cars teach themselves to drive</h1>
       <p class="lead">Nobody programs the driving. Each sports car has a small neural network for a brain, and evolution finds the weights. The physics are real: tyre grip, weight transfer, engine power, hills and gravity. The goal: finish <b>3 laps</b> without leaving the road.</p>
       <ol class="steps">
-        <li><b>Sense</b><span>Each car shoots distance rays at the road edges, and feels what a driver feels: speed, g-forces, gear and revs, the hills and bends ahead.</span></li>
+        <li><b>Sense</b><span>Each car shoots distance rays at the road edges, and feels what a driver feels: speed, g-forces, gear and revs, the hills and bends ahead, and where it sits on the racing line.</span></li>
         <li><b>Think</b><span>The numbers flow through the neural network and come out as the driver's moves: steering wheel, gas/brake pedal, gear shifts and handbrake.</span></li>
         <li><b>Try</b><span>A whole population drives at once, each with a slightly different brain. Generation 1 is pure random chaos.</span></li>
         <li><b>Score</b><span>It is a time attack. Distance earns points, pace multiplies them, and the quickest finisher wins. Dawdle and you are eliminated.</span></li>
@@ -125,7 +127,8 @@
         <li>Open <b>Driver's senses</b> and switch senses off or on. Can it still race without g-forces, or without reading the bends ahead?</li>
         <li>Crank <b>Mutation strength</b> to the max and watch learning fall apart. Then set it near zero.</li>
         <li>Turn <b>Tyre grip</b> down to 0.4 (ice), or <b>Engine power</b> up to 1000 hp, and see if they adapt.</li>
-        <li>Set <b>Gear reward</b> to 0: do they still learn to shift? Or switch <b>Gearbox</b> to Auto and compare lap times.</li>
+        <li>Set <b>Gear reward</b> to 0: do they still learn to shift? Or switch <b>Gearbox</b> to Auto and compare lap times. In a gear that is too tall the engine lugs, and below a crawl it stalls — only 1st pulls away from rest.</li>
+        <li>Turn on <b>Learn without rendering</b> (or <b>Headless</b>) to train as fast as the tab allows. A reload keeps the brains, the generation and your settings. <b>Reset all</b> starts fresh.</li>
         <li>Turn on <b>Car collisions</b>, train, then set <b>Cars in the champion run</b> to 8 and press Run champion for a race.</li>
         <li>Turn <b>Drift reward</b> up and watch them learn the handbrake.</li>
         <li>Set <b>Gravity</b> to the Moon's 1.6 and watch the cars float through corners.</li>

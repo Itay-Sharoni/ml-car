@@ -1,7 +1,7 @@
 // The simulation: sports-car physics, distance sensors, fitness scoring and the
 // genetic algorithm. No rendering in here, so it also runs headless in Node.
 import { Brain } from './brain.js';
-import { buildTrack } from './track.js';
+import { buildTrack, racingLine } from './track.js';
 
 export const DT = 1 / 60;
 const SUBSTEPS = 2;
@@ -15,38 +15,122 @@ const G0 = 9.81;              // one "g"
 const SLIP_PEAK = 0.144;      // slip angle (rad) where a tyre grips best
 const LOOK_NEAR = 40, LOOK_FAR = 100; // how far ahead (m) the driver reads the road
 
-// Six-speed gearbox and engine. Torque is fairly flat and falls away at high
-// revs, so power peaks near 6700 rpm. In each gear the push at the wheels is
-// torque x gear ratio: a low gear pushes hard but runs out of revs, a high gear
-// is weak at low speed. Being in the wrong gear costs real acceleration.
-// Gears have consequences: first runs out of revs at about 62 km/h, holding the
-// engine on the rev limiter blows it up, and a gear that is too high for the
-// speed bogs the engine down until it has almost no push at all.
-const GEAR_TOP = [60, 100, 145, 195, 255, 340]; // km/h at 7500 rpm in each gear
-export const GEARS = GEAR_TOP.length;
-export const REDLINE = 7800, IDLE = 900;
-const SHIFT_TIME = 0.25, SHIFT_CUT = 0.1; // a shift takes this long; the engine is disconnected for the first part
-const torqueAt = (rpm) => 1 - 0.6 * ((rpm - 4500) / 4500) ** 2;
-let TQ_PEAK = 0; // peak of torque x rpm, so that "power" means peak power
-for (let r = IDLE; r <= REDLINE; r += 50) TQ_PEAK = Math.max(TQ_PEAK, torqueAt(r) * r);
-const revsAt = (kmh, g) => Math.max(IDLE, (7500 * kmh) / GEAR_TOP[g]); // below idle the clutch slips
-// Push at the driven wheels (N) at full throttle in gear g (0-based). Zero on the rev limiter.
-function thrust(g, kmh, watts) {
-  const raw = (7500 * kmh) / GEAR_TOP[g], rpm = raw < IDLE ? IDLE : raw;
-  if (rpm > REDLINE) return 0;
-  // Lugging: only first gear can pull away from rest (the clutch slips). In a
-  // higher gear the engine bogs below about 2000 rpm and loses most of its push.
-  const lug = g === 0 || raw >= 2000 ? 1 : Math.max(0.3, (raw - 500) / 1500);
-  return (watts * torqueAt(rpm) * (27000 / GEAR_TOP[g]) * lug) / TQ_PEAK;
+// Mazda MX-5 (ND) class drivetrain. A light car and a real 6-speed, not a
+// supercar that can pull in top gear from a crawl.
+//
+// Gearbox: 2016+ SKYACTIV-MT ratios and final drive, 205/45R17 tyre.
+//   1st 5.087, 2nd 2.991, 3rd 2.035, 4th 1.594, 5th 1.286, 6th 1.000, final 2.866.
+// There is no clutch. 1st gear is the exception: below idle the clutch is
+// assumed to slip, so 1st can launch from a standstill and never stalls.
+// In every other gear, engine rpm is locked to road speed. Below STALL_RPM the
+// engine dies, drive disappears, and it stays dead until the driver is back in
+// 1st and the starter has cranked (CRANK_TIME). A high gear at low speed therefore
+// has almost no push (it lugs) and then stalls outright.
+//
+// Torque shape follows the 2.0 SKYACTIV: peak torque in the mid range, power
+// peak near 6800 rpm, falling to the 7500 rpm redline. `cfg.power` scales it,
+// so "horsepower" really is peak horsepower.
+export const GEAR_RATIOS = [5.087, 2.991, 2.035, 1.594, 1.286, 1.000];
+export const FINAL_DRIVE = 2.866;
+export const WHEEL_RADIUS = 0.308; // m, 205/45R17
+export const GEARS = GEAR_RATIOS.length;
+export const REDLINE = 7500, IDLE = 900, STALL_RPM = 650;
+export const LUG_RPM = 2100; // below this in 2nd+, torque collapses
+export const CRANK_TIME = 0.8; // seconds in 1st before a stalled engine fires
+export const POWER_BAND = [3800, 7100]; // rpm where this curve is actually pulling
+const DRIVE_EFF = 0.92;
+const SHIFT_TIME = 0.25, SHIFT_CUT = 0.1; // a shift takes this long; drive is cut for the first part
+const OVERALL = GEAR_RATIOS.map((r) => r * FINAL_DRIVE);
+const CIRC = 2 * Math.PI * WHEEL_RADIUS;
+const RAD_PER_RPM = Math.PI / 30;
+
+// Relative torque. 1.0 is peak torque (~4200 rpm). Power (shape × rpm) peaks ~6800.
+const TQ_RPM = [800, 1500, 2500, 3500, 4200, 5000, 6000, 6800, 7200, 7500];
+const TQ_REL = [0.52, 0.70, 0.86, 0.96, 1.00, 0.97, 0.90, 0.83, 0.76, 0.68];
+export function torqueShape(rpm) {
+  if (!(rpm > 0)) return 0;
+  if (rpm < TQ_RPM[0]) return TQ_REL[0] * (rpm / TQ_RPM[0]);
+  if (rpm >= TQ_RPM[TQ_RPM.length - 1]) return TQ_REL[TQ_REL.length - 1];
+  let i = 1;
+  while (TQ_RPM[i] < rpm) i++;
+  const t = (rpm - TQ_RPM[i - 1]) / (TQ_RPM[i] - TQ_RPM[i - 1]);
+  return TQ_REL[i - 1] + (TQ_REL[i] - TQ_REL[i - 1]) * t;
 }
-// The gear with the most usable push at this speed (ties go to the lower gear).
-function bestGear(kmh, watts, cap) {
+let SHAPE_PEAK = 0; // max of shape(rpm) * rpm, so engineTorque * rpm * RAD_PER_RPM peaks at `watts`
+for (let r = 250; r <= REDLINE; r += 25) SHAPE_PEAK = Math.max(SHAPE_PEAK, torqueShape(r) * r);
+
+export function engineTorque(rpm, watts) {
+  return (watts * torqueShape(rpm)) / (SHAPE_PEAK * RAD_PER_RPM);
+}
+
+// Engine rpm locked to road speed. 0 at a standstill in every gear (1st then
+// reports idle to the driver — the clutch is slipping — but the raw value is 0).
+export function rpmAtSpeed(kmh, gearIndex) {
+  if (!(kmh > 0) || gearIndex < 0 || gearIndex >= GEARS) return 0;
+  return (kmh * OVERALL[gearIndex]) / (CIRC * 0.06);
+}
+export function speedAtRpm(rpm, gearIndex) {
+  return (rpm * CIRC * 0.06) / OVERALL[gearIndex];
+}
+
+// 1.0 in the power band. In 2nd and above, torque falls to nothing as rpm
+// sinks from LUG_RPM toward the stall. 1st never lugs: the clutch keeps the
+// engine at idle while the car is slower than idle speed.
+export function lugFactor(gearIndex, rpm) {
+  if (gearIndex <= 0) return 1;
+  if (rpm >= LUG_RPM) return 1;
+  if (rpm <= STALL_RPM) return 0;
+  const t = (rpm - STALL_RPM) / (LUG_RPM - STALL_RPM);
+  return t * t;
+}
+
+// Longitudinal push at the wheels (N) at full throttle. 0 on the rev limiter,
+// 0 when this gear would be stalled, and only a trickle while lugging.
+// Not clamped to the tyres: a gear that makes twice the force is twice as good,
+// even if both would spin the wheels. Clamping here is what used to make 6th
+// look as good as 2nd whenever the engine was strong enough to break traction.
+export function wheelForce(gearIndex, kmh, watts) {
+  if (gearIndex < 0 || gearIndex >= GEARS || !(watts > 0)) return 0;
+  const raw = rpmAtSpeed(kmh, gearIndex);
+  if (gearIndex > 0 && raw < STALL_RPM) return 0;
+  if (raw > REDLINE) return 0;
+  const rpm = gearIndex === 0 ? Math.max(IDLE, raw) : raw;
+  const T = engineTorque(rpm, watts) * lugFactor(gearIndex, rpm);
+  return (T * OVERALL[gearIndex] * DRIVE_EFF) / WHEEL_RADIUS;
+}
+
+// Compression braking (N). Strongest in a low gear near the redline. Nothing
+// in 1st below idle (clutch slipping) and nothing once the engine has stalled.
+export function engineBrakeForce(gearIndex, kmh, watts) {
+  const raw = rpmAtSpeed(kmh, gearIndex);
+  if (gearIndex <= 0 && raw < IDLE) return 0;
+  if (raw <= STALL_RPM) return 0;
+  const rpm = Math.min(raw, REDLINE);
+  const T = engineTorque(rpm, watts) * 0.28 * (rpm / REDLINE);
+  return (T * OVERALL[gearIndex] * DRIVE_EFF) / WHEEL_RADIUS;
+}
+
+// Gear index (0-based) with the most wheel force. A slightly weaker lower gear
+// still wins, so "best" doesn't flicker between two near-equal ratios.
+export function bestGear(kmh, watts) {
   let best = 0, bestF = -1;
   for (let g = 0; g < GEARS; g++) {
-    const f = Math.min(cap, thrust(g, kmh, watts));
-    if (f > bestF * 1.0001) { bestF = f; best = g; }
+    const f = wheelForce(g, kmh, watts);
+    if (f > bestF * 1.03) { bestF = f; best = g; }
   }
   return best;
+}
+export function bestForce(kmh, watts) {
+  let bestF = 0;
+  for (let g = 0; g < GEARS; g++) bestF = Math.max(bestF, wheelForce(g, kmh, watts));
+  return bestF;
+}
+
+// Fraction of a run spent in each gear (index 0 = 1st). Stalled time is separate.
+export function gearMix(car) {
+  let sum = car.stallTime || 0;
+  for (let g = 0; g < car.gearTime.length; g++) sum += car.gearTime[g];
+  return Array.from(car.gearTime, (t) => (sum > 0 ? t / sum : 0));
 }
 const CAR_R = 1.25; // cars are discs of this radius for car-to-car contact
 
@@ -70,8 +154,8 @@ export const SENSES = [
     { label: 'corner g', dir: true, read: (c) => c.ay / 15, show: (c) => gs(Math.abs(c.ay)) },
     { label: 'vertical g', read: (c) => (c.gz - 1) * 2, show: (c) => c.gz.toFixed(2) + ' g' },
   ] },
-  { key: 'senseEngine', title: 'Engine', inputs: [
-    { label: 'gear', read: (c) => c.gear / GEARS, show: (c) => String(c.gear) },
+  { key: 'senseEngine', title: 'Gear & revs', inputs: [
+    { label: 'gear', read: (c) => c.gear / GEARS, show: (c) => (c.engineOut ? c.gear + ' stalled' : String(c.gear)) },
     { label: 'revs', read: (c) => c.rpm / REDLINE, show: (c) => Math.round(Math.min(c.rpm, REDLINE) / 100) * 100 + ' rpm' },
   ] },
   { key: 'senseHills', title: 'Depth: hills', inputs: [
@@ -84,8 +168,8 @@ export const SENSES = [
     { label: `bend ${LOOK_FAR}m`, dir: true, read: (c, s) => (s.look.bendF[c.seg] + c.yawErr) / 1.2, show: (c, s) => deg(s.look.bendF[c.seg] + c.yawErr) },
   ] },
   { key: 'senseLane', title: 'Place on the road', inputs: [
-    { label: 'lane', dir: true, read: (c, s) => c.side / s.track.hw, show: (c) => (Math.abs(c.side) < 0.25 ? 'centre' : Math.abs(c.side).toFixed(1) + ' m ' + (c.side > 0 ? 'left' : 'right')) },
-    { label: 'heading', dir: true, read: (c) => c.yawErr / 0.6, show: (c) => deg(c.yawErr) },
+    { label: 'line', dir: true, read: (c, s) => c.lineOff / s.track.hw, show: (c) => (Math.abs(c.lineOff) < 0.3 ? 'on the line' : Math.abs(c.lineOff).toFixed(1) + ' m ' + (c.lineOff > 0 ? 'left' : 'right')) },
+    { label: 'to line', dir: true, read: (c) => c.lineYaw / 0.6, show: (c) => deg(c.lineYaw) },
   ] },
   { key: 'senseTyres', title: 'Tyre feel', inputs: [
     { label: 'front slip', dir: true, read: (c) => c.af / SLIP_PEAK, show: (c) => Math.abs(c.af * 57.3).toFixed(1) + '°' },
@@ -104,22 +188,26 @@ export const SENSE_KEYS = SENSES.map((g) => g.key);
 // so evolution can lean on the new senses gradually instead of being thrown by them.
 export function senseInputs(cfg) {
   const list = [];
-  for (const g of SENSES) if (cfg[g.key]) for (const inp of g.inputs) list.push({ ...inp, group: g.title, quiet: g.key !== 'senseMotion' });
+  // Speed and the tachometer are read at full strength: you cannot choose a gear
+  // from a whisper of rpm. Every other sense is quieter (cfg.senseGain) so a
+  // mutation of those extra connections is a small shove, not a new car.
+  for (const g of SENSES) if (cfg[g.key]) for (const inp of g.inputs) list.push({ ...inp, group: g.title, quiet: g.key !== 'senseMotion' && g.key !== 'senseEngine' });
   return list;
 }
 
 export const defaults = {
-  // evolution
-  population: 80,
-  elites: 3,
-  tournament: 5,
-  mutationRate: 0.08,
-  mutationStrength: 0.25,
+  // evolution — tuned so a manual MX-5 with every sense on still finishes laps
+  // (see README). Gear reward is high enough that "6th everywhere" loses.
+  population: 120,
+  elites: 4,
+  tournament: 4,
+  mutationRate: 0.07,
+  mutationStrength: 0.22,
   crossover: true,
   speedWeight: 1, // how much pace counts in the score (0 = only distance matters)
-  gearWeight: 0.3,  // manual gearbox: score bonus for the right gear, penalty for the wrong one
+  gearWeight: 0.5, // manual gearbox: right gear multiplies the score up, a lug or a stall multiplies it down
   driftWeight: 0,   // points for sliding sideways at speed (0 = drifting is not rewarded)
-  minPace: 0.4,     // cars slower than this fraction of par pace are eliminated
+  minPace: 0.65,    // above what 1st gear can sustain, so cruising the whole lap in 1st is too slow
   timeLimit: 300,
   lapsTarget: 3,
   // racing
@@ -136,23 +224,24 @@ export const defaults = {
   sensorRange: 120,
   sensorFov: 140,
   sensorFocus: 1,   // >1 packs more rays toward straight ahead
-  senseGain: 0.2,      // how loudly the senses below (except speed & balance) speak to the brain
+  senseGain: 0.35,     // how loudly the senses below speed and the tachometer speak to the brain
   senseMotion: true,   // speed, sideways slide, spin
   senseG: true,        // g-forces: accelerating/braking, cornering, light or heavy over hills
   senseEngine: true,   // gear and revs
   senseHills: true,    // slope here and the rise or fall of the road ahead
   senseBends: true,    // which way the road goes ahead
-  senseLane: false,    // place across the road and angle to it
-  senseTyres: false,   // front and rear tyre slip
-  senseControls: false, // where the steering wheel and pedals are right now
+  senseLane: true,     // offset and angle from the fastest-lap racing line
+  senseTyres: true,    // front and rear tyre slip
+  senseControls: true, // where the steering wheel and pedals are right now
   hiddenLayers: 1,
   hiddenSize: 10,
-  // car
-  power: 420,      // hp
-  mass: 1300,      // kg
-  grip: 1.25,      // tyre friction coefficient
-  downforce: 1.5,  // aero: more grip the faster you go
-  brake: 1.6,      // max brake force in g
+  // car — Mazda MX-5 class. Power, weight and the rev limit are what make the
+  // gearbox matter; grip and downforce stay a little friendly so learning finishes laps.
+  power: 155,      // hp, peak. A 2016 MX-5 2.0; the curve's power peak is near 6800 rpm
+  mass: 1050,      // kg
+  grip: 1.3,       // a bit above a stock MX-5 summer tyre, so the population can learn the road
+  downforce: 1.0,  // enough aero to make fast corners learnable; the engine is still a road car
+  brake: 1.3,      // max brake force in g
   gravity: 9.81,
   steerLock: 0.55, // rad
   drive: 'RWD',
@@ -206,6 +295,7 @@ export class Sim {
   buildTrack() {
     const c = this.cfg;
     this.track = buildTrack({ seed: c.trackSeed, points: c.trackPoints, twist: c.trackTwist, width: c.trackWidth, radius: c.trackSize, hills: c.trackHills });
+    this.line = racingLine(this.track);
     // what a driver sees looking down the road: how much it turns and climbs
     // over the next LOOK_NEAR and LOOK_FAR metres, for every point of the track
     const T = this.track, N = T.n;
@@ -247,7 +337,7 @@ export class Sim {
       for (let i = 0; i < N; i++) { // accelerate out of corners
         const j = (i + 1) % N;
         const kmh = v[i] * 3.6;
-        const a = Math.min(traction, thrust(bestGear(kmh, watts, 1e9), kmh, watts) / m) - (0.372 * v[i] * v[i]) / m - g * T.slope[i];
+        const a = Math.min(traction, wheelForce(bestGear(kmh, watts), kmh, watts) / m) - (0.372 * v[i] * v[i]) / m - g * T.slope[i];
         v[j] = Math.min(v[j], Math.sqrt(Math.max(9, v[i] * v[i] + 2 * a * ds)));
       }
       for (let i = N - 1; i >= 0; i--) { // brake in time for the next one
@@ -271,7 +361,7 @@ export class Sim {
     this.gen = 1;
     this.history = [];
     this.champion = seed || null;
-    this.records = { lap: false, finish: false, bestTime: Infinity, bestFitness: 0 };
+    this.records = { lap: false, finish: false, bestTime: Infinity, bestFitness: 0, bestLap: Infinity };
     const brains = [];
     for (let i = 0; i < c.population; i++) {
       if (!seed) brains.push(new Brain(sizes));
@@ -283,6 +373,67 @@ export class Sim {
   // Same brains, fresh attempt (used when the track changes).
   restartGeneration() {
     this.spawn(this.cars.map((c) => c.brain));
+  }
+
+  // A lap split, for the "best lap" progress readout.
+  noteLap(car) {
+    const crossed = Math.floor(Math.max(0, car.prog) / this.track.n);
+    if (crossed <= car.lapsDone) return;
+    const lapT = car.time - car.lapAt;
+    car.lapAt = car.time;
+    car.lapsDone = crossed;
+    if (lapT > 1 && lapT < this.records.bestLap) this.records.bestLap = lapT;
+  }
+
+  // Learning state for localStorage. Infinity doesn't survive JSON, so empty
+  // records become null and restore() puts Infinity back.
+  snapshot() {
+    const pack = (b) => (b ? Array.from(b.w) : null);
+    const fin = (n) => (typeof n === 'number' && Number.isFinite(n) ? n : null);
+    return {
+      gen: this.gen,
+      records: {
+        lap: !!this.records.lap,
+        finish: !!this.records.finish,
+        bestTime: fin(this.records.bestTime),
+        bestFitness: this.records.bestFitness || 0,
+        bestLap: fin(this.records.bestLap),
+      },
+      history: this.history.slice(-400).map((s) => ({ ...s, bestTime: fin(s.bestTime), bestLap: fin(s.bestLap) })),
+      brains: this.cars.map((c) => pack(c.brain)),
+      champion: pack(this.champion),
+      top: (this.top || []).map(pack),
+    };
+  }
+
+  // 'ok' if the population was put back, 'mismatch' if the saved brains don't
+  // fit this brain shape (caller keeps the fresh brains and the current settings).
+  restore(data) {
+    if (!data || !data.brains || !data.brains.length) return 'empty';
+    const sizes = brainSizes(this.cfg);
+    const need = Brain.count(sizes);
+    if (data.brains.some((w) => !w || w.length !== need)) return 'mismatch';
+    const brainOf = (w) => new Brain(sizes, Float32Array.from(w));
+    this.gen = data.gen > 0 ? data.gen | 0 : 1;
+    const rec = data.records || {};
+    this.records = {
+      lap: !!rec.lap,
+      finish: !!rec.finish,
+      bestTime: typeof rec.bestTime === 'number' ? rec.bestTime : Infinity,
+      bestFitness: rec.bestFitness || 0,
+      bestLap: typeof rec.bestLap === 'number' ? rec.bestLap : Infinity,
+    };
+    this.history = (data.history || []).map((s) => ({
+      ...s,
+      bestTime: typeof s.bestTime === 'number' ? s.bestTime : Infinity,
+      bestLap: typeof s.bestLap === 'number' ? s.bestLap : Infinity,
+    }));
+    this.champion = data.champion && data.champion.length === need ? brainOf(data.champion) : null;
+    this.top = (data.top || []).filter((w) => w && w.length === need).map(brainOf);
+    this.inputs = senseInputs(this.cfg);
+    this.controls = controlNames(this.cfg);
+    this.spawn(data.brains.map(brainOf));
+    return 'ok';
   }
 
   spawn(brains) {
@@ -311,11 +462,14 @@ export class Sim {
       vx: 0, vy: 0, r: 0, v: 0, ax: 0, ay: 0,   // body-frame velocity, yaw rate, speed, accelerations
       gz: this.cfg.gravity / G0, af: 0, ar: 0,  // vertical g, front and rear tyre slip angles
       gear: 1, rpm: IDLE, shiftT: 0, grade: 0,  // gearbox, slope under the car
+      engineOut: false, crankT: 0, stalls: 0,   // stalled engine: no drive until 1st and a crank
+      gearTime: new Float64Array(GEARS), stallTime: 0,
       heat: 0,                                  // seconds of engine abuse on the rev limiter
       gearOk: 1, gearSum: 0, drift: 0, hits: 0, // right-gear score (now and summed), drift points, contacts
       steer: 0, thr: 0, hand: 0, slip: false,   // steering wheel, pedal (+gas / -brake), handbrake
-      seg: i, segAbs: 0, prog: 0, bestProg: 0, stall: 0, lat: 0, side: 0, yawErr: 0, off: false,
-      alive: true, finished: false, why: '', time: 0, fitness: 0,
+      seg: i, segAbs: 0, prog: 0, bestProg: 0, stall: 0, lat: 0, side: 0, yawErr: 0,
+      lineOff: 0, lineYaw: 0, lapsDone: 0, lapAt: 0, off: false,
+      alive: true, finished: false, why: '', time: 0, fitness: 0, topSpeed: 0,
       rays: new Float32Array(n), inp: new Float32Array(n + extra),
     };
   }
@@ -399,18 +553,25 @@ export class Sim {
     const Wf = Math.max(150, (m * gN * CG_B) / WB - shift + 0.4 * down);
     const Wr = Math.max(150, (m * gN * CG_A) / WB + shift + 0.6 * down);
 
-    // engine through the gearbox, engine braking when off the gas, brakes
+    // engine through the gearbox, engine braking when off the gas, brakes.
+    // rpm is locked to forward speed. 2nd and above stall below STALL_RPM and
+    // stay dead (no clutch to bump-start). 1st never stalls.
     let Fxf = 0, Fxr = 0, Fd = 0;
-    const gi = car.gear - 1, over = (7500 * v * 3.6) / GEAR_TOP[gi] - REDLINE; // v = the speed the dashboard shows
-    if (over > 0) {
-      // Past the red line the wheels are driving the engine, not the other way
-      // round. Whatever the pedal is doing, the engine holds the car back, harder
-      // the further over it is, so no gear can run faster than its top speed.
-      Fd = -m * 9.81 * Math.min(1, over / 300);
+    this.noteStall(car);
+    const gi = car.gear - 1, kmh = Math.max(0, car.vx) * 3.6, watts = c.power * 745.7;
+    const raw = rpmAtSpeed(kmh, gi);
+    if (car.engineOut) {
+      Fd = 0;
+    } else if (raw > REDLINE) {
+      // Past the red line the wheels are driving the engine. Fuel is cut, and
+      // the engine holds the car back harder the further over it is, so no gear
+      // can run faster than its top speed whatever the pedal is doing.
+      const over = raw - REDLINE;
+      Fd = -engineBrakeForce(gi, kmh, watts) - m * 9.81 * Math.min(1.1, over / 250);
     } else if (car.thr > 0) {
-      if (car.shiftT <= SHIFT_TIME - SHIFT_CUT) Fd = car.thr * Math.min(1.15 * m * 9.81, thrust(gi, v * 3.6, c.power * 745.7));
-    } else if (car.vx > 2) {
-      Fd = -0.12 * m * 9.81 * (GEAR_TOP[0] / GEAR_TOP[gi]) * Math.min(1, car.rpm / REDLINE); // strongest in a low gear at high revs
+      if (car.shiftT <= SHIFT_TIME - SHIFT_CUT) Fd = car.thr * Math.min(1.15 * m * 9.81, wheelForce(gi, kmh, watts));
+    } else if (car.vx > 1.5) {
+      Fd = -engineBrakeForce(gi, kmh, watts);
     }
     if (c.drive === 'RWD') Fxr = Fd; else if (c.drive === 'FWD') Fxf = Fd; else { Fxf = 0.4 * Fd; Fxr = 0.6 * Fd; }
     if (car.thr < 0 && car.vx > 0.2) {
@@ -472,8 +633,53 @@ export class Sim {
   shift(car, dir) {
     const g = car.gear + dir;
     if (car.shiftT > 0 || g < 1 || g > GEARS) return;
-    if (dir < 0 && (7500 * car.v * 3.6) / GEAR_TOP[g - 1] > REDLINE) return;
+    if (dir < 0 && rpmAtSpeed(Math.max(0, car.vx) * 3.6, g - 1) > REDLINE) return;
     car.gear = g; car.shiftT = SHIFT_TIME;
+  }
+
+  // 2nd gear and above: engine rpm below the stall threshold kills it. The
+  // stall latches — rolling back up above that rpm does not restart it, because
+  // there is no clutch to bump-start. 1st never stalls, even at a full stop.
+  noteStall(car) {
+    if (car.engineOut || car.gear <= 1) return;
+    if (rpmAtSpeed(Math.max(0, car.vx) * 3.6, car.gear - 1) < STALL_RPM) {
+      car.engineOut = true;
+      car.crankT = 0;
+      car.stalls++;
+      car.rpm = 0;
+    }
+  }
+
+  // Automatic gearbox: one ratio at a time, toward whatever gear actually pushes
+  // hardest. A stall walks it back to 1st, which is the only gear that restarts.
+  autoShift(car) {
+    if (car.shiftT > 0) return;
+    if (car.engineOut) { if (car.gear > 1) this.shift(car, -1); return; }
+    const want = bestGear(Math.max(0, car.vx) * 3.6, this.cfg.power * 745.7) + 1;
+    if (want !== car.gear) this.shift(car, want > car.gear ? 1 : -1);
+  }
+
+  // Rpm the driver sees, and the starter. Cranking only advances in 1st with
+  // the shift finished. Any other gear aborts the crank and leaves the engine dead.
+  settleEngine(car, dt) {
+    const raw = rpmAtSpeed(Math.max(0, car.vx) * 3.6, car.gear - 1);
+    if (car.engineOut) {
+      if (car.gear === 1 && car.shiftT <= 0) {
+        car.crankT += dt;
+        car.rpm = 380;
+        if (car.crankT >= CRANK_TIME) {
+          car.engineOut = false;
+          car.crankT = 0;
+          car.rpm = Math.max(IDLE, raw);
+        }
+      } else { car.crankT = 0; car.rpm = 0; }
+    } else if (car.gear === 1) {
+      car.rpm = Math.min(REDLINE + 400, Math.max(IDLE, raw)); // clutch slip below idle
+    } else {
+      car.rpm = Math.min(REDLINE + 400, Math.max(0, raw));
+    }
+    if (car.engineOut) car.stallTime += dt;
+    else car.gearTime[car.gear - 1] += dt;
   }
 
   // steerCmd in -1..1 (positive = left), thrCmd in -1..1 (negative = brake, 0 = coast), handCmd 0..1
@@ -489,19 +695,28 @@ export class Sim {
     d = handCmd - car.hand; mx = 5 * dt;
     car.hand += d > mx ? mx : d < -mx ? -mx : d;
     if (car.shiftT > 0) car.shiftT -= dt;
+    if (cfg.gearbox !== 'Manual') this.autoShift(car);
 
     for (let k = 0; k < SUBSTEPS; k++) this.physics(car, dt / SUBSTEPS);
     car.v = Math.hypot(car.vx, car.vy);
-    // gearbox: is this the right gear? +1 = all the push the engine could give
-    // at this speed, 0 = half of it, -1 = none (bogged down or on the limiter)
-    const kmh = car.v * 3.6, watts = cfg.power * 745.7, cap = 1.15 * cfg.mass * 9.81;
-    const ideal = bestGear(kmh, watts, cap), bestF = Math.min(cap, thrust(ideal, kmh, watts));
-    const have = () => Math.min(cap, thrust(car.gear - 1, kmh, watts));
-    if (cfg.gearbox !== 'Manual' && ideal !== car.gear - 1 && car.shiftT <= 0 && bestF > have() * 1.04) { car.gear = ideal + 1; car.shiftT = SHIFT_TIME; }
-    car.rpm = Math.min(REDLINE + 300, revsAt(kmh, car.gear - 1));
-    // bouncing off the rev limiter cooks the engine; it recovers at half the rate
-    car.heat = car.rpm >= REDLINE - 150 ? car.heat + dt : Math.max(0, car.heat - dt / 2);
-    car.gearOk = bestF > 0 ? (2 * have()) / bestF - 1 : 1;
+    if (car.v > car.topSpeed) car.topSpeed = car.v;
+    this.settleEngine(car, dt);
+    // bouncing off the rev limiter cooks the engine; it recovers at half the rate.
+    // A stalled engine is not on the limiter, so the damage fades while it is dead.
+    car.heat = !car.engineOut && car.rpm >= REDLINE - 150 ? car.heat + dt : Math.max(0, car.heat - dt / 2);
+    // Right gear? +1 = all the push the engine could give at this speed, 0 = half
+    // of it, -1 = none (lugging, stalled, or sitting on the rev limiter). Scored
+    // from uncapped engine force, so a tall gear cannot tie a short one just
+    // because both would overwhelm the tyres.
+    const kmh = Math.max(0, car.vx) * 3.6, watts = cfg.power * 745.7;
+    const bestF = bestForce(kmh, watts);
+    const have = car.engineOut ? 0 : wheelForce(car.gear - 1, kmh, watts);
+    // Squared, not linear. Half the push used to score 0, so a tall gear that
+    // could merely keep up looked as good as the gear that actually accelerates,
+    // and evolution parked in 6th. Half the push is now about -0.5; only a gear
+    // close to the best one scores above zero. Stalled or on the limiter is -1.
+    const ratio = bestF > 1 ? Math.max(0, Math.min(1, have / bestF)) : (car.engineOut ? 0 : 1);
+    car.gearOk = ratio * ratio * 2 - 1;
     car.gearSum += car.gearOk * dt;
     // drift points: metres travelled sideways-ish, weighted by the slide angle
     if (car.v > 8) { const beta = Math.abs(Math.atan2(car.vy, car.vx)); if (beta > 0.17) car.drift += Math.min(beta, 0.8) * car.v * dt; }
@@ -531,6 +746,20 @@ export class Sim {
     car.side = offX * T.nx[i] + offZ * T.nz[i];
     car.grade = T.slope[i] * along;
     car.pitch = Math.atan(car.grade);
+    // Place on the road is measured from the fastest-lap racing line, not the
+    // centreline. Positive lineOff = left of that line. lineYaw = how far the
+    // line's direction sits to the left of the nose.
+    const L = this.line;
+    if (L) {
+      const offL = L.off[i] * (1 - bestU) + L.off[i2] * bestU;
+      car.lineOff = car.side - offL;
+      let ltx = L.tx[i] * (1 - bestU) + L.tx[i2] * bestU;
+      let ltz = L.tz[i] * (1 - bestU) + L.tz[i2] * bestU;
+      const ll = Math.hypot(ltx, ltz) || 1;
+      ltx /= ll; ltz /= ll;
+      const alongL = ltx * sh + ltz * ch;
+      car.lineYaw = Math.atan2(ltx * ch - ltz * sh, alongL);
+    }
   }
 
   drive(car) {
@@ -614,6 +843,7 @@ export class Sim {
     for (const car of this.cars) {
       if (!car.alive) continue;
       this.drive(car);
+      this.noteLap(car);
       if (car.off) { this.kill(car, 'crashed'); continue; }
       if (cfg.revLimit > 0 && car.heat > cfg.revLimit) { this.kill(car, 'blew its engine'); continue; }
       if (car.prog > car.bestProg + 0.25) { car.bestProg = car.prog; car.stall = 0; }
@@ -651,6 +881,11 @@ export class Sim {
       finished: ranked.filter((c) => c.finished).length,
       bestTime: ranked.reduce((m, c) => (c.finished ? Math.min(m, c.time) : m), Infinity),
       par: this.par.total,
+      gear: this.gearScore(ranked[0]),
+      gears: gearMix(ranked[0]),
+      bestLap: this.records.bestLap,
+      why: ranked[0].why,
+      topKmh: ranked.reduce((m, c) => Math.max(m, c.topSpeed || 0), 0) * 3.6,
     };
     this.history.push(stats);
     this.records.bestFitness = Math.max(this.records.bestFitness, stats.best);
@@ -710,6 +945,7 @@ export class Sim {
       const r = s.all[i];
       if (!r.alive) continue;
       this.drive(r);
+      this.noteLap(r);
       const out = (why) => { r.alive = false; r.why = why; r.vx = r.vy = r.r = r.v = 0; };
       if (r.off) out('crashed');
       else if (this.cfg.revLimit > 0 && r.heat > this.cfg.revLimit) out('blew its engine');
@@ -718,6 +954,7 @@ export class Sim {
       if (r.alive && r.prog >= laps * N) { r.finished = true; out('finished'); }
     }
     this.drive(car);
+    this.noteLap(car);
     if (this.cfg.collide) this.collide(s.all);
     s.top = Math.max(s.top, car.v);
     s.maxG = Math.max(s.maxG, Math.hypot(car.ax, car.ay) / 9.81);
@@ -747,8 +984,11 @@ export class Sim {
     if (!h) return;
     this.sense(h);
     if (shift && this.cfg.gearbox === 'Manual') this.shift(h, shift);
+    const wasOut = h.engineOut;
     this.move(h, steer / (1 + h.v / 16), thr, DT, hand); // keyboard steering gets gentler with speed
     h.time += DT;
+    this.noteLap(h);
+    if (h.engineOut && !wasOut) this.emit('humanStall');
     const blown = this.cfg.revLimit > 0 && h.heat > this.cfg.revLimit;
     if (h.off || blown) { this.human = this.makeCar(null, -1); this.emit('humanCrash', blown ? 'engine' : 'road'); }
   }

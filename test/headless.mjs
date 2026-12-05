@@ -23,9 +23,13 @@ for (let r = 0; r < runs; r++) {
   sim.startSolo();
   while (!sim.solo.done) sim.step();
   const s = sim.solo;
+  const mix = s.car.gearTime;
+  const gsum = mix.reduce((a, b) => a + b, 0) + s.car.stallTime;
+  const pct = [...mix].map((t) => Math.round((100 * t) / (gsum || 1)));
   console.log(
     `run ${r}: track ${sim.track.length.toFixed(0)}m  first lap @gen ${lapGen}  finished @gen ${finGen}  best ${best.toFixed(1)}s` +
-    `  | champion: ${s.ok ? 'finished' : s.car.why} ${s.car.time.toFixed(1)}s, laps ${s.laps.map((t) => t.toFixed(1)).join('/')}, top ${(s.top * 3.6).toFixed(0)} km/h, ${s.maxG.toFixed(2)} g  (${Date.now() - t0}ms)`
+    `  | champion: ${s.ok ? 'finished' : s.car.why} ${s.car.time.toFixed(1)}s, laps ${s.laps.map((t) => t.toFixed(1)).join('/')}, top ${(s.top * 3.6).toFixed(0)} km/h, ${s.maxG.toFixed(2)} g` +
+    `  gears% ${pct.join('/')} stall ${Math.round((100 * s.car.stallTime) / (gsum || 1))}%  (${Date.now() - t0}ms)`
   );
   if (finGen === null || !s.ok) failed = true;
 }
