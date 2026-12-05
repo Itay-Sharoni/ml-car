@@ -1,13 +1,14 @@
 {
   "name": "ml-car",
   "private": true,
-  "version": "1.7.0",
+  "version": "1.8.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node test/headless.mjs"
+    "test": "node test/gearbox.mjs && node test/headless.mjs",
+    "learn": "node test/learn.mjs"
   },
   "dependencies": {
     "three": "^0.170.0"

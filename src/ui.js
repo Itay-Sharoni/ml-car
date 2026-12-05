@@ -1,4 +1,5 @@
 // Control panel (generated from SCHEMA), telemetry, charts, toasts, confetti.
+import { REDLINE, POWER_BAND } from './sim.js';
 
 // kind: live = takes effect instantly | next = from the next generation
 //       track = rebuilds the road      | reset = brain shape changes, learning restarts
@@ -13,9 +14,9 @@ export const SCHEMA = [
       { key: 'mutationStrength', label: 'Mutation strength', min: 0.02, max: 1.5, step: 0.01, kind: 'next', hint: 'How big each nudge is. Big = wild exploration. Small = careful fine-tuning.' },
       { key: 'crossover', label: 'Crossover (two parents)', type: 'toggle', kind: 'next', hint: 'Children mix the weights of two parents instead of cloning one.' },
       { key: 'speedWeight', label: 'Speed reward', min: 0, max: 3, step: 0.1, kind: 'next', hint: 'How much pace counts in the score. 0 = only distance matters, so slow and safe wins. Higher pushes cars to be fast, at the price of more crashes.' },
-      { key: 'gearWeight', label: 'Gear reward', min: 0, max: 1, step: 0.05, kind: 'next', hint: 'Manual gearbox only. Revs, speed and gear are locked together, and the engine pulls hardest between about 4500 and 7400 rpm (the green line under the rev bar). Time spent in the gear that keeps the revs there multiplies the score up; a wrong gear (bogged down, or on the limiter) multiplies it down. 0 = no gear points.' },
+      { key: 'gearWeight', label: 'Gear reward', min: 0, max: 1, step: 0.05, kind: 'next', hint: 'Manual gearbox only. Each moment is scored by how much of the engine\'s possible push the chosen gear delivers: +1 in the best gear, about −0.5 at half the push, −1 when the engine is lugging, stalled, or on the rev limiter. Only a gear close to the best one scores above zero. The average multiplies the whole score, so sitting in 6th does not win. 0 = no gear points.' },
       { key: 'driftWeight', label: 'Drift reward', min: 0, max: 5, step: 0.1, kind: 'next', zero: 'off', hint: 'Points for sliding sideways at speed. Off by default: sliding is slow. Turn it up and evolution starts showing off.' },
-      { key: 'minPace', label: 'Minimum pace', pct: true, min: 0, max: 0.9, step: 0.05, kind: 'live', zero: 'off', hint: 'Cars that fall behind this share of par pace are eliminated for being too slow.' },
+      { key: 'minPace', label: 'Minimum pace', pct: true, min: 0, max: 0.9, step: 0.05, kind: 'live', zero: 'off', hint: 'Cars that fall behind this share of par pace are eliminated for being too slow. 1st gear tops out near 60 km/h, so a low minimum lets a car cruise the whole race in 1st. Around 65% of par, that is no longer fast enough and it has to shift.' },
       { key: 'lapsTarget', label: 'Laps to finish', min: 1, max: 10, step: 1, kind: 'live', hint: 'How many laps count as finishing the race.' },
       { key: 'timeLimit', label: 'Time limit', unit: 's', min: 30, max: 600, step: 10, kind: 'live', hint: 'A generation ends when every car has crashed or finished, or after this long.' },
     ],
@@ -45,12 +46,12 @@ export const SCHEMA = [
       { key: 'sensorFov', label: 'Field of view', unit: '°', min: 40, max: 300, step: 10, kind: 'live', hint: 'How wide the rays fan out around the nose.' },
       { key: 'sensorFocus', label: 'Forward focus', min: 1, max: 3, step: 0.1, kind: 'live', hint: '1 spreads rays evenly. Higher packs more of them toward straight ahead.' },
       { key: 'senseMotion', label: 'Speed & balance', type: 'toggle', kind: 'reset', hint: 'Speedometer, sideways slide and how fast the car is rotating. 3 inputs.' },
-      { key: 'senseGain', label: 'Sense strength', pct: true, min: 0.05, max: 1, step: 0.05, kind: 'live', hint: 'How loudly the senses from G-forces down speak to the brain, compared with eyes and speed. Low keeps learning stable: evolution leans on them gradually. High lets them dominate, and mutations break more.' },
+      { key: 'senseGain', label: 'Sense strength', pct: true, min: 0.05, max: 1, step: 0.05, kind: 'live', hint: 'How loudly the senses from G-forces down (except the tachometer, which is always full strength) speak to the brain, compared with eyes and speed. Low keeps learning stable: evolution leans on them gradually. High lets them dominate, and mutations break more.' },
       { key: 'senseG', label: 'G-forces', type: 'toggle', kind: 'reset', hint: 'The seat of the pants: pushed back under power, thrown forward under braking, sideways in corners, light over crests and heavy in dips. 3 inputs.' },
-      { key: 'senseEngine', label: 'Gear & revs', type: 'toggle', kind: 'reset', hint: 'Which gear the automatic gearbox is in, and the engine rpm. The engine pulls hardest near the top of the rev range. 2 inputs.' },
+      { key: 'senseEngine', label: 'Gear & revs', type: 'toggle', kind: 'reset', hint: 'Which gear the manual gearbox is in, and the engine rpm. The engine pulls hardest in the middle of the rev range. In 2nd or higher, low rpm lugs it, and too low stalls it. 1st can pull away from rest. 2 inputs.' },
       { key: 'senseHills', label: 'Depth: hills', type: 'toggle', kind: 'reset', hint: 'The slope under the car, and how much the road rises or falls over the next 40 m and 100 m. 3 inputs.' },
       { key: 'senseBends', label: 'Depth: bends ahead', type: 'toggle', kind: 'reset', hint: 'Which way the road points 40 m and 100 m ahead of the nose: reading the corner before getting there. 2 inputs.' },
-      { key: 'senseLane', label: 'Place on the road', type: 'toggle', kind: 'reset', hint: 'How far left or right of the centre line, and the angle to the road. 2 inputs.' },
+      { key: 'senseLane', label: 'Place on the road', type: 'toggle', kind: 'reset', hint: 'How far left or right of the fastest-lap racing line, and the angle to that line. The line is the quickest path around this road, not its centre. 2 inputs.' },
       { key: 'senseTyres', label: 'Tyre feel', type: 'toggle', kind: 'reset', hint: 'Slip angle of the front and rear tyres: how close they are to letting go. 2 inputs.' },
       { key: 'senseControls', label: 'Hands & feet', type: 'toggle', kind: 'reset', hint: 'Where the steering wheel and the pedal are right now. They take time to move. 2 inputs.' },
     ],
@@ -64,9 +65,9 @@ export const SCHEMA = [
     ],
   },
   {
-    title: 'Sports car', hint: 'A real vehicle model: tyre slip, weight transfer, aero and a power-limited engine. Change it live and the brains have to cope.',
+    title: 'Sports car', hint: 'A Mazda MX-5 class road car: tyre slip, weight transfer, a little aero, and a power-limited engine with a real 6-speed. Change it live and the brains have to cope.',
     items: [
-      { key: 'power', label: 'Engine power', unit: ' hp', min: 80, max: 1200, step: 10, kind: 'live', hint: 'More power = faster on the straights, and easier to spin the rear wheels.' },
+      { key: 'power', label: 'Engine power', unit: ' hp', min: 80, max: 1200, step: 10, kind: 'live', hint: 'Peak horsepower. 155 hp is a Mazda MX-5: the torque curve peaks in the mid range and falls toward the 7500 rpm redline. More power is faster on the straights, and easier to spin the rear wheels.' },
       { key: 'mass', label: 'Weight', unit: ' kg', min: 600, max: 2600, step: 50, kind: 'live', hint: 'Heavier cars accelerate, brake and change direction more slowly.' },
       { key: 'grip', label: 'Tyre grip', min: 0.3, max: 2.2, step: 0.05, kind: 'live', hint: 'Friction coefficient. 0.4 is ice, 0.8 is rain, 1.25 is sports tyres, 1.8 is racing slicks.' },
       { key: 'downforce', label: 'Downforce', min: 0, max: 5, step: 0.1, kind: 'live', hint: 'Wings push the car into the road at speed: more grip in fast corners.' },
@@ -95,6 +96,7 @@ export const SCHEMA = [
       { key: 'showSensors', obj: 'view', label: 'Show sensor rays', type: 'toggle', kind: 'live', hint: 'Green = far from the edge, red = close.' },
       { key: 'hideDead', obj: 'view', label: 'Hide crashed cars', type: 'toggle', kind: 'live', hint: 'Wrecks show where the population struggles.' },
       { key: 'sound', obj: 'view', label: 'Engine sound', type: 'toggle', kind: 'live', hint: 'Hear the leader rev through the gears.' },
+      { key: 'headless', obj: 'view', label: 'Learn without rendering', type: 'toggle', kind: 'live', hint: 'Run the simulation as fast as this tab allows, with the 3D view only refreshing now and then. Generation, best fitness and best lap stay on screen. Same learning as Play, just without drawing every frame.' },
       { type: 'buttons', buttons: [{ action: 'defaults', label: 'Restore all default settings' }] },
     ],
   },
@@ -216,6 +218,7 @@ export class UI {
     $('lapSub').textContent =
       mode === 'drive' ? 'You are driving — arrows or WASD'
       : mode === 'solo' ? `Champion run · ${fmtTime(car.time)}${gearTxt}`
+      : this.view.headless ? `Headless · generation ${sim.gen} · best fitness ${Math.round(sim.records.bestFitness)} · best lap ${fmtTime(sim.records.bestLap)}`
       : car && !car.alive ? `Leader ${car.why}` : `Leader · ${fmtTime(car ? car.time : 0)} · ${car ? Math.round(sim.pace(car) * 100) : 0}% of par pace${gearTxt}`;
     [...$('pips').children].forEach((el, i) => (el.firstChild.style.width = Math.max(0, Math.min(1, p - i)) * 100 + '%'));
   }
@@ -229,22 +232,23 @@ export class UI {
     // rev bar
     const segs = 24, bw = (w - 16) / segs;
     for (let i = 0; i < segs; i++) {
-      const on = i / segs < rpm / 7800;
+      const on = i / segs < rpm / REDLINE;
       ctx.fillStyle = on ? (i >= segs - 4 ? '#ff4d4d' : i >= segs - 9 ? css('--gold') : '#5fd38d') : 'rgba(255,255,255,.1)';
       ctx.fillRect(8 + i * bw, 4, bw - 2, 7);
     }
-    // the good rev range: where the engine pulls hardest (about 4500 to 7400 rpm)
+    // the good rev range: where this engine pulls hardest
     ctx.fillStyle = 'rgba(95,211,141,.75)';
-    ctx.fillRect(8 + (4500 / 7800) * (w - 16), 13, ((7400 - 4500) / 7800) * (w - 16), 2);
+    ctx.fillRect(8 + (POWER_BAND[0] / REDLINE) * (w - 16), 13, ((POWER_BAND[1] - POWER_BAND[0]) / REDLINE) * (w - 16), 2);
     // speed + gear
     ctx.textBaseline = 'alphabetic'; ctx.textAlign = 'left';
     ctx.fillStyle = text; ctx.font = '800 34px ui-sans-serif, system-ui';
     ctx.fillText(Math.round(kmh), 8, 56);
     ctx.fillStyle = mute; ctx.font = '10px ui-sans-serif, system-ui';
     ctx.fillText('km/h', 8, 70);
-    const over = rpm >= 7650; // on the rev limiter
-    if (over) ctx.fillStyle = '#ff4d4d';
-    ctx.fillText(over ? 'SHIFT UP!' : 'GEAR', 96, 32);
+    const over = !car.engineOut && rpm >= REDLINE - 150;
+    const stalled = !!car.engineOut;
+    if (over || stalled) ctx.fillStyle = '#ff4d4d';
+    ctx.fillText(stalled ? (car.gear === 1 && car.crankT > 0 ? 'CRANK' : 'STALLED') : over ? 'SHIFT UP!' : 'GEAR', 96, 32);
     // the gear number goes green in the right gear and red in the wrong one
     ctx.fillStyle = car.gearOk > 0.8 ? '#5fd38d' : car.gearOk > 0.3 ? css('--gold') : '#ff4d4d';
     ctx.font = '800 26px ui-sans-serif, system-ui';
@@ -438,6 +442,13 @@ export class UI {
     for (let i = 0; i < T.n; i++) (i ? ctx.lineTo(X(T.cx[i]), Y(T.cz[i])) : ctx.moveTo(X(T.cx[i]), Y(T.cz[i])));
     ctx.closePath();
     ctx.strokeStyle = '#59606d'; ctx.lineWidth = Math.max(3, T.width * s); ctx.stroke();
+    const L = sim.line;
+    if (L) {
+      ctx.beginPath();
+      for (let i = 0; i < T.n; i++) (i ? ctx.lineTo(X(L.x[i]), Y(L.z[i])) : ctx.moveTo(X(L.x[i]), Y(L.z[i])));
+      ctx.closePath();
+      ctx.strokeStyle = css('--gold'); ctx.lineWidth = 1.5; ctx.stroke();
+    }
     ctx.strokeStyle = '#fff'; ctx.lineWidth = 2;
     ctx.beginPath(); ctx.moveTo(X(T.lx[0]), Y(T.lz[0])); ctx.lineTo(X(T.rx[0]), Y(T.rz[0])); ctx.stroke();
     for (const c of cars) {

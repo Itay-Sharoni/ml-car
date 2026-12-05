@@ -137,3 +137,50 @@ export function buildTrack({ seed = 1, points = 12, twist = 0.35, width = 13, ra
   }
   return { n: N, cx, cy, cz, tx, tz, nx, nz, lx, lz, rx, rz, curv: S.curv, slope, curvV, segLen: S.step, length: S.total, hw, width, R, seed };
 }
+
+// Fastest-lap racing line: a rubber band pulled tight inside the road.
+// Each point may slide along the road's left/right normal, but not past a
+// margin inside the edge (so a car on the line is still on the tarmac).
+// Pulling every point onto the straight between its neighbours, then clamping,
+// is the usual minimum-curvature relaxation: the line stays wide on the way
+// into a corner, clips the inside, and opens out on the exit.
+// off[i] is metres left of the centreline (positive = left). length is shorter
+// than the centreline whenever the line cuts a corner.
+export function racingLine(track, margin = 1.15) {
+  const N = track.n;
+  const limit = Math.max(0.3, track.hw - margin);
+  const off = new Float64Array(N);
+  const px = new Float64Array(N), pz = new Float64Array(N);
+  const place = () => {
+    for (let i = 0; i < N; i++) {
+      px[i] = track.cx[i] + track.nx[i] * off[i];
+      pz[i] = track.cz[i] + track.nz[i] * off[i];
+    }
+  };
+  place();
+  const next = new Float64Array(N);
+  for (let it = 0; it < 160; it++) {
+    for (let i = 0; i < N; i++) {
+      const a = (i + N - 1) % N, b = (i + 1) % N;
+      const dx = px[b] - px[a], dz = pz[b] - pz[a];
+      const den = track.nx[i] * dz - track.nz[i] * dx;
+      let target = off[i];
+      if (den > 1e-5 || den < -1e-5) target = ((px[a] - track.cx[i]) * dz - (pz[a] - track.cz[i]) * dx) / den;
+      if (target > limit) target = limit;
+      else if (target < -limit) target = -limit;
+      next[i] = off[i] * 0.3 + target * 0.7;
+    }
+    off.set(next);
+    place();
+  }
+  const tx = new Float64Array(N), tz = new Float64Array(N);
+  let length = 0;
+  for (let i = 0; i < N; i++) {
+    const a = (i + N - 1) % N, b = (i + 1) % N;
+    length += Math.hypot(px[b] - px[i], pz[b] - pz[i]);
+    const dx = px[b] - px[a], dz = pz[b] - pz[a];
+    const L = Math.hypot(dx, dz) || 1;
+    tx[i] = dx / L; tz[i] = dz / L;
+  }
+  return { off, x: px, z: pz, tx, tz, length, limit };
+}

@@ -1,16 +1,40 @@
-import { Sim, defaults, DT, brainSizes, SENSE_KEYS } from './sim.js';
+import { Sim, defaults, DT, brainSizes, SENSE_KEYS, REDLINE } from './sim.js';
 import { Brain } from './brain.js';
 import { World } from './world.js';
 import { UI, fmtTime, fmtGap } from './ui.js';
 
 const $ = (id) => document.getElementById(id);
-const SAVE_KEY = 'mlcar.champion.v2';
+const SAVE_KEY = 'mlcar.champion.v2'; // manual "save champion" slot
+const STATE_KEY = 'mlcar.state.v3';   // autosave: settings, toggles, population, records
 
+const viewDefaults = { showSensors: true, hideDead: false, sound: false, headless: false };
+
+function readSave() {
+  try {
+    const raw = localStorage.getItem(STATE_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch { return null; }
+}
+
+const saved = readSave();
 const cfg = { ...defaults };
-const view = { showSensors: true, hideDead: false, sound: false };
+if (saved && saved.cfg) {
+  for (const k of Object.keys(defaults)) {
+    if (k in saved.cfg && typeof saved.cfg[k] === typeof defaults[k]) cfg[k] = saved.cfg[k];
+  }
+}
+const view = { ...viewDefaults };
+if (saved && saved.view) {
+  for (const k of Object.keys(viewDefaults)) if (typeof saved.view[k] === 'boolean') view[k] = saved.view[k];
+}
 const state = { paused: true, speed: 2, driving: false, trainSpeed: 2 };
 
 const sim = new Sim(cfg);
+let restoreNote = null;
+if (saved && saved.sim) {
+  const r = sim.restore(saved.sim);
+  restoreNote = r === 'ok' ? 'restored' : r === 'mismatch' ? 'mismatch' : null;
+}
 const world = new World($('scene'));
 world.setTrack(sim.track);
 window.mlcar = { sim, world, cfg, state }; // handy for poking around in the console
@@ -19,16 +43,21 @@ const ui = new UI(cfg, view, onChange, onAction);
 
 // ---- settings changes -----------------------------------------------------
 function onChange(item) {
-  if (item.key === 'sound') return setSound(view.sound);
+  if (item.key === 'sound') { setSound(view.sound); scheduleSave(); return; }
+  if (item.key === 'headless') { syncHeadless(); scheduleSave(); return; }
   if (item.kind === 'reset') {
+    // Brain shape changed (a sense, the gearbox, the network). New random brains.
+    // Every other setting — power, mutation, the road — stays as the user left it.
     exitSolo();
     sim.reset();
     ui.drawChart(sim.history);
-    ui.toast('Brain shape changed — learning restarted');
+    saveState();
+    ui.toast('Brain shape changed — learning restarted, other settings kept');
   } else if (item.kind === 'track') {
     newTrack(cfg.trackSeed);
   } else {
     sim.updatePar(); // car or race settings changed: the ideal time changes with them
+    scheduleSave();
   }
 }
 
@@ -39,6 +68,7 @@ function newTrack(seed) {
   sim.restartGeneration();
   if (sim.solo) startSolo();
   focus = null;
+  scheduleSave();
 }
 
 function onAction(a) {
@@ -58,21 +88,48 @@ function onAction(a) {
     Object.assign(cfg, next);
     sim.reset(new Brain(brainSizes(cfg), Float32Array.from(data.w)));
     ui.refresh(); ui.drawChart(sim.history);
+    saveState();
     ui.toast('Champion loaded — population seeded from it');
   } else if (a === 'defaults') {
-    exitSolo();
-    Object.assign(cfg, defaults);
-    sim.buildTrack();
-    world.setTrack(sim.track);
-    sim.reset();
-    focus = null;
-    ui.refresh(); ui.drawChart(sim.history);
-    ui.toast('Default settings restored — learning restarted');
+    startFresh();
+  }
+}
+
+// Wipe the autosave, put every setting back, and start from random brains.
+function startFresh() {
+  exitSolo();
+  try { localStorage.removeItem(STATE_KEY); } catch { /* private mode */ }
+  Object.assign(cfg, defaults);
+  Object.assign(view, viewDefaults);
+  syncHeadless();
+  setSound(false);
+  sim.buildTrack();
+  world.setTrack(sim.track);
+  sim.reset();
+  focus = null;
+  ui.refresh(); ui.drawChart(sim.history);
+  ui.toast('Starting fresh — defaults restored, save cleared');
+}
+
+let saveTimer = 0;
+function scheduleSave() { clearTimeout(saveTimer); saveTimer = setTimeout(saveState, 300); }
+function saveState() {
+  clearTimeout(saveTimer);
+  const payload = { v: 3, cfg: { ...cfg }, view: { ...view }, sim: sim.snapshot() };
+  try {
+    localStorage.setItem(STATE_KEY, JSON.stringify(payload));
+  } catch {
+    // Quota: keep the brains that matter and drop the full population.
+    try {
+      payload.sim.brains = (payload.sim.top && payload.sim.top.length ? payload.sim.top : payload.sim.brains.slice(0, 8));
+      payload.sim.history = payload.sim.history.slice(-40);
+      localStorage.setItem(STATE_KEY, JSON.stringify(payload));
+    } catch { /* still nothing we can do */ }
   }
 }
 
 // ---- sim events -------------------------------------------------------------
-sim.on('generation', () => { ui.drawChart(sim.history); focus = null; });
+sim.on('generation', () => { ui.drawChart(sim.history); focus = null; saveState(); });
 sim.on('track', () => { world.setTrack(sim.track); ui.toast('New road generated'); });
 sim.on('milestone', (kind, car) => {
   if (kind === 'lap') ui.toast(`Generation ${sim.gen}: first full lap!`);
@@ -83,6 +140,7 @@ sim.on('milestone', (kind, car) => {
   if (kind === 'record') ui.toast(`New record: ${fmtTime(car.time)}, ${fmtGap(car.time - sim.par.total)} vs par (generation ${sim.gen})`);
 });
 sim.on('humanCrash', (why) => ui.toast(why === 'engine' ? 'You blew the engine on the rev limiter — shift up with E' : 'You left the road — back to the start line'));
+sim.on('humanStall', () => ui.toast('Engine stalled — get into 1st (Q) and it will restart'));
 
 // ---- champion solo run --------------------------------------------------------
 function renderSolo() {
@@ -129,12 +187,20 @@ $('bSoloNew').onclick = () => { newTrack((Math.random() * 1e9) | 0); ui.toast('A
 
 // ---- transport --------------------------------------------------------------
 function setPaused(p) { state.paused = p; $('bPlay').textContent = p ? 'Play' : 'Pause'; }
-function setSpeed(v) { state.speed = v; $('speed').value = v; $('speedV').textContent = v + '×'; }
+function setSpeed(v) { state.speed = v; $('speed').value = v; if (!view.headless) $('speedV').textContent = v + '×'; }
+function syncHeadless() {
+  document.body.classList.toggle('headless', !!view.headless);
+  const b = $('bHeadless');
+  if (b) b.classList.toggle('on', !!view.headless);
+  $('speedV').textContent = view.headless ? 'max' : state.speed + '×';
+}
 $('bPlay').onclick = () => setPaused(!state.paused);
 $('speed').oninput = (e) => setSpeed(Number(e.target.value));
 $('bSkip').onclick = () => { if (sim.solo) ui.toast('Go back to training first'); else sim.evolve(); };
 $('bTrack').onclick = () => { newTrack((Math.random() * 1e9) | 0); ui.toast('New road generated'); };
-$('bReset').onclick = () => { exitSolo(); sim.reset(); ui.drawChart(sim.history); focus = null; ui.toast('Fresh random brains'); };
+$('bReset').onclick = () => { exitSolo(); sim.reset(); ui.drawChart(sim.history); focus = null; saveState(); ui.toast('Fresh random brains — your settings were kept'); };
+$('bFresh').onclick = () => startFresh();
+$('bHeadless').onclick = () => { view.headless = !view.headless; syncHeadless(); ui.refresh(); scheduleSave(); ui.toast(view.headless ? 'Learning without rendering — as fast as this tab allows' : 'Rendering every frame again'); };
 $('bHelp').onclick = () => $('help').classList.remove('hidden');
 $('bStart').onclick = () => { $('help').classList.add('hidden'); setPaused(false); };
 $('help').onclick = (e) => { if (e.target === $('help')) $('bStart').click(); };
@@ -185,7 +251,7 @@ function setSound(on) {
 function updateSound(car) {
   if (!audio || !view.sound) return;
   const t = audio.ctx.currentTime, live = car && car.alive && !state.paused;
-  const f = 40 + ((car ? car.rpm : 900) / 7800) * 170;
+  const f = 40 + ((car ? car.rpm : 900) / REDLINE) * 170;
   audio.o1.frequency.setTargetAtTime(f, t, 0.04);
   audio.o2.frequency.setTargetAtTime(f / 2, t, 0.04);
   audio.lp.frequency.setTargetAtTime(500 + f * 5, t, 0.05);
@@ -209,20 +275,27 @@ function pickFocus() {
 }
 
 // ---- main loop ------------------------------------------------------------
-let last = performance.now(), acc = 0, hacc = 0, frame = 0;
+let last = performance.now(), acc = 0, hacc = 0, frame = 0, lastPaint = 0;
 function loop(now) {
   const dt = Math.min(0.1, (now - last) / 1000);
   last = now;
   let simDt = 0;
   if (!state.paused) {
-    acc += (dt * state.speed) / DT;
-    let steps = Math.floor(acc);
-    acc -= steps;
-    simDt = steps * DT;
+    const budget = view.headless ? 140 : 22;
     const t0 = performance.now();
-    while (steps-- > 0) {
-      sim.step();
-      if (performance.now() - t0 > 22) { acc = 0; break; } // keep the UI smooth at high speeds
+    if (view.headless) {
+      // As many steps as this frame can take. The 3D view is not drawn every
+      // step, which is where the time goes; the HUD still updates each frame.
+      while (performance.now() - t0 < budget) { sim.step(); simDt += DT; }
+    } else {
+      acc += (dt * state.speed) / DT;
+      let steps = Math.floor(acc);
+      acc -= steps;
+      simDt = steps * DT;
+      while (steps-- > 0) {
+        sim.step();
+        if (performance.now() - t0 > budget) { acc = 0; break; } // keep the UI smooth at high speeds
+      }
     }
     if (sim.human) {
       hacc += dt / DT;
@@ -235,7 +308,12 @@ function loop(now) {
   const f = pickFocus();
   const cars = sim.solo ? sim.solo.all : sim.cars;
   const watched = sim.human || f; // the car whose dashboard we show
-  world.render(sim, cars, f, view, dt, simDt);
+  // Headless still paints a frame a few times a second, so the road doesn't
+  // freeze forever, but it does not render the thousands of steps in between.
+  if (!view.headless || now - lastPaint > 500) {
+    world.render(sim, cars, f, view, dt, simDt);
+    lastPaint = now;
+  }
   ui.hud(sim, watched, sim.human ? 'drive' : sim.solo ? 'solo' : 'train');
   ui.drawDash(watched);
   updateSound(watched);
@@ -246,4 +324,12 @@ function loop(now) {
   requestAnimationFrame(loop);
 }
 ui.drawChart(sim.history);
+syncHeadless();
+if (restoreNote) {
+  $('help').classList.add('hidden');
+  ui.refresh();
+  if (restoreNote === 'restored') ui.toast(`Restored generation ${sim.gen} — press Play to continue`);
+  else { ui.toast('Saved brains did not fit these settings — settings kept, learning restarted'); saveState(); }
+}
+addEventListener('pagehide', saveState);
 requestAnimationFrame(loop);
