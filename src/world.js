@@ -5,9 +5,10 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { mulberry32 } from './track.js';
 import { sensorAngle } from './sim.js';
+import { EYE, PITCH_RAYS } from './sight.js';
 
 const MAX_CARS = 320;
-const MAX_RAYS = 16;
+const MAX_RAYS = 24; // edge rays (up to 15) plus the pitched crest rays
 const MAX_SMOKE = 160;
 const GRASS = 0x6fae52;
 
@@ -441,20 +442,36 @@ export class World {
     this.rays.visible = this.hits.visible = !!showRays;
     if (showRays) {
       const P = this.rays.geometry.attributes.position, C = this.rays.geometry.attributes.color;
-      const nr = Math.min(rc.rays.length, MAX_RAYS);
-      for (let k = 0; k < nr; k++) {
-        const a = rc.h + sensorAngle(cfg, k, rc.rays.length), dist = rc.rays[k];
-        const ex = rc.x + Math.sin(a) * dist, ez = rc.z + Math.cos(a) * dist;
-        const ry = rc.y + 0.7;
-        P.setXYZ(k * 2, rc.x, ry, rc.z); P.setXYZ(k * 2 + 1, ex, ry, ez);
-        col.setHSL(0.36 * Math.min(1, dist / cfg.sensorRange), 0.95, 0.55);
+      const edgeN = Math.min(rc.rays.length, MAX_RAYS);
+      const pitchN = cfg.senseSight && rc.pitchRays ? Math.min(rc.pitchRays.length, PITCH_RAYS.length, MAX_RAYS - edgeN) : 0;
+      const put = (k, x0, y0, z0, x1, y1, z1, dist, hue) => {
+        P.setXYZ(k * 2, x0, y0, z0); P.setXYZ(k * 2 + 1, x1, y1, z1);
+        col.setHSL(hue * Math.min(1, dist / cfg.sensorRange), 0.9, 0.55);
         C.setXYZ(k * 2, col.r, col.g, col.b); C.setXYZ(k * 2 + 1, col.r, col.g, col.b);
-        d.position.set(ex, ry, ez); d.rotation.set(0, 0, 0); d.scale.setScalar(dist < cfg.sensorRange - 0.01 ? 1 : 0.0001); d.updateMatrix();
+        d.position.set(x1, y1, z1); d.rotation.set(0, 0, 0); d.scale.setScalar(dist < cfg.sensorRange - 0.01 ? 1 : 0.0001); d.updateMatrix();
         this.hits.setMatrixAt(k, d.matrix); this.hits.setColorAt(k, col);
+      };
+      for (let k = 0; k < edgeN; k++) {
+        const a = rc.h + sensorAngle(cfg, k, rc.rays.length), dist = rc.rays[k];
+        const ry = rc.y + 0.7;
+        put(k, rc.x, ry, rc.z, rc.x + Math.sin(a) * dist, ry, rc.z + Math.cos(a) * dist, dist, 0.33);
       }
+      // Pitched gazes, drawn from eye height down onto the road. Each ends where
+      // that gaze meets the surface, or at the brow when a crest hides the rest.
+      // A little spread across the lane keeps the five lines from stacking.
+      const T = sim.track, yEye = rc.y + EYE;
+      for (let k = 0; k < pitchN; k++) {
+        const dist = rc.pitchRays[k];
+        const steps = Math.max(1, Math.round(dist / T.segLen));
+        const i = (((rc.seg + steps) % T.n) + T.n) % T.n;
+        const side = (k - (pitchN - 1) / 2) * 0.85;
+        put(edgeN + k, rc.x, yEye, rc.z,
+          T.cx[i] + T.nx[i] * side, T.cy[i] + 0.45, T.cz[i] + T.nz[i] * side, dist, 0.55);
+      }
+      const nDraw = edgeN + pitchN;
       d.scale.setScalar(1);
-      this.rays.geometry.setDrawRange(0, nr * 2);
-      this.hits.count = nr;
+      this.rays.geometry.setDrawRange(0, nDraw * 2);
+      this.hits.count = nDraw;
       P.needsUpdate = C.needsUpdate = true;
       this.hits.instanceMatrix.needsUpdate = true;
       this.hits.instanceColor.needsUpdate = true;

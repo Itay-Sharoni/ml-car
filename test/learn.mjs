@@ -14,7 +14,10 @@ sim.on('generation', (s) => {
   console.log(
     `gen ${String(s.gen).padStart(3)}  fitness ${s.best.toFixed(0).padStart(8)}  best lap ${clock(s.bestLap).padStart(6)}s` +
     `  race ${clock(s.bestTime).padStart(6)}s  gear ${s.gear.toFixed(2)}  gears% [${gears}]` +
-    `  laps ${s.laps}  finished ${s.finished}  top ${s.topKmh.toFixed(0)} km/h  ${s.why}  (${((Date.now() - t0) / 1000).toFixed(0)}s)`
+    `  laps ${s.laps}  finished ${s.finished}  top ${s.topKmh.toFixed(0)} km/h` +
+    `  hand ${(100 * (s.hand || 0)).toFixed(0)}% idle ${(100 * (s.handIdle || 0)).toFixed(0)}%` +
+    `  blind ${(s.blind || 0).toFixed(2)} crest ${s.crest || 0}/${s.crashes || 0}` +
+    `  ${s.why}  (${((Date.now() - t0) / 1000).toFixed(0)}s)`
   );
 });
 
