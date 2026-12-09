@@ -329,7 +329,7 @@ if (restoreNote) {
   $('help').classList.add('hidden');
   ui.refresh();
   if (restoreNote === 'restored') ui.toast(`Restored generation ${sim.gen} — press Play to continue`);
-  else { ui.toast('Saved brains did not fit these settings — settings kept, learning restarted'); saveState(); }
+  else { ui.toast('Saved brains were built for different inputs — settings kept, learning restarted'); saveState(); }
 }
 addEventListener('pagehide', saveState);
 requestAnimationFrame(loop);

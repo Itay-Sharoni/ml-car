@@ -2,6 +2,9 @@
 // genetic algorithm. No rendering in here, so it also runs headless in Node.
 import { Brain } from './brain.js';
 import { buildTrack, racingLine } from './track.js';
+import { EYE, PITCH_RAYS, horizonMap, crestMap, castPitchRays, sightSpeed } from './sight.js';
+
+export { PITCH_RAYS, EYE, sightSpeed };
 
 export const DT = 1 / 60;
 const SUBSTEPS = 2;
@@ -14,6 +17,8 @@ export const SPEED_REF = 70; // m/s used to normalise the speed input
 const G0 = 9.81;              // one "g"
 const SLIP_PEAK = 0.144;      // slip angle (rad) where a tyre grips best
 const LOOK_NEAR = 40, LOOK_FAR = 100; // how far ahead (m) the driver reads the road
+// Handbrake output is tanh, so 0 is "do nothing". Below this the lever stays down.
+export const HAND_ON = 0.62;
 
 // Mazda MX-5 (ND) class drivetrain. A light car and a real 6-speed, not a
 // supercar that can pull in top gear from a crawl.
@@ -163,6 +168,16 @@ export const SENSES = [
     { label: `hill ${LOOK_NEAR}m`, read: (c, s) => s.look.hillN[c.seg] * 8, show: (c, s) => rise(s.look.hillN[c.seg], LOOK_NEAR) },
     { label: `hill ${LOOK_FAR}m`, read: (c, s) => s.look.hillF[c.seg] * 8, show: (c, s) => rise(s.look.hillF[c.seg], LOOK_FAR) },
   ] },
+  { key: 'senseSight', title: 'Sight: crests', inputs: [
+    // Full strength, like the eyes: a quiet "you are blind" is too easy to ignore.
+    // The five pitched rays are drawn in the world; these four numbers are what
+    // they add up to. Feeding each ray in as well made the brain large enough
+    // that learning often never finished a lap.
+    { label: 'sight', loud: true, read: (c, s) => c.sight / s.cfg.sensorRange, show: (c) => Math.round(c.sight) + ' m visible' },
+    { label: 'pitch', read: (c) => c.pitch / 0.12, show: (c) => (c.pitch >= 0 ? '+' : '−') + Math.abs(c.pitch * 57.3).toFixed(1) + '°' },
+    { label: 'vertical', read: (c) => c.vyUp / 6, show: (c) => (c.vyUp >= 0 ? '+' : '−') + Math.abs(c.vyUp).toFixed(1) + ' m/s' },
+    { label: 'crest ahead', read: (c) => c.crest / 0.08, show: (c) => (c.crest > 0.04 ? 'crest' : 'level') },
+  ] },
   { key: 'senseBends', title: 'Depth: bends', inputs: [
     { label: `bend ${LOOK_NEAR}m`, dir: true, read: (c, s) => (s.look.bendN[c.seg] + c.yawErr) / 0.8, show: (c, s) => deg(s.look.bendN[c.seg] + c.yawErr) },
     { label: `bend ${LOOK_FAR}m`, dir: true, read: (c, s) => (s.look.bendF[c.seg] + c.yawErr) / 1.2, show: (c, s) => deg(s.look.bendF[c.seg] + c.yawErr) },
@@ -191,7 +206,7 @@ export function senseInputs(cfg) {
   // Speed and the tachometer are read at full strength: you cannot choose a gear
   // from a whisper of rpm. Every other sense is quieter (cfg.senseGain) so a
   // mutation of those extra connections is a small shove, not a new car.
-  for (const g of SENSES) if (cfg[g.key]) for (const inp of g.inputs) list.push({ ...inp, group: g.title, quiet: g.key !== 'senseMotion' && g.key !== 'senseEngine' });
+  for (const g of SENSES) if (cfg[g.key]) for (const inp of g.inputs) list.push({ ...inp, group: g.title, quiet: !inp.loud && g.key !== 'senseMotion' && g.key !== 'senseEngine' });
   return list;
 }
 
@@ -206,6 +221,8 @@ export const defaults = {
   crossover: true,
   speedWeight: 1, // how much pace counts in the score (0 = only distance matters)
   gearWeight: 0.5, // manual gearbox: right gear multiplies the score up, a lug or a stall multiplies it down
+  sightWeight: 0.9, // speed the car could not stop from, inside the distance it can see, multiplies the score down
+  handWeight: 0.85, // holding the handbrake while the car is not rotating multiplies the score down
   driftWeight: 0,   // points for sliding sideways at speed (0 = drifting is not rewarded)
   minPace: 0.65,    // above what 1st gear can sustain, so cruising the whole lap in 1st is too slow
   timeLimit: 300,
@@ -229,6 +246,7 @@ export const defaults = {
   senseG: true,        // g-forces: accelerating/braking, cornering, light or heavy over hills
   senseEngine: true,   // gear and revs
   senseHills: true,    // slope here and the rise or fall of the road ahead
+  senseSight: true,    // how far the road surface is visible, pitch, vertical speed, pitched gaze rays
   senseBends: true,    // which way the road goes ahead
   senseLane: true,     // offset and angle from the fastest-lap racing line
   senseTyres: true,    // front and rear tyre slip
@@ -316,6 +334,10 @@ export class Sim {
     };
     const near = look(LOOK_NEAR), far = look(LOOK_FAR);
     this.look = { bendN: near.bend, hillN: near.hill, bendF: far.bend, hillF: far.hill };
+    // How far the road surface stays visible, and whether a crest is coming.
+    // Built out to the longest sensor range the slider allows, then clipped per car.
+    this.horizon = horizonMap(this.track, 250);
+    this.crestAhead = crestMap(this.track, 45);
     if (this.human) this.human = this.makeCar(null, -1);
     this.updatePar();
   }
@@ -467,16 +489,34 @@ export class Sim {
       heat: 0,                                  // seconds of engine abuse on the rev limiter
       gearOk: 1, gearSum: 0, drift: 0, hits: 0, // right-gear score (now and summed), drift points, contacts
       steer: 0, thr: 0, hand: 0, slip: false,   // steering wheel, pedal (+gas / -brake), handbrake
+      handSum: 0, handIdle: 0,                  // time the lever is pulled, and pulled without a real slide
       seg: i, segAbs: 0, prog: 0, bestProg: 0, stall: 0, lat: 0, side: 0, yawErr: 0,
       lineOff: 0, lineYaw: 0, lapsDone: 0, lapAt: 0, off: false,
+      sight: this.cfg.sensorRange, crest: 0, vyUp: 0, blindTime: 0, blindSum: 0, blindHold: 0,
       alive: true, finished: false, why: '', time: 0, fitness: 0, topSpeed: 0,
-      rays: new Float32Array(n), inp: new Float32Array(n + extra),
+      rays: new Float32Array(n),
+      pitchRays: new Float32Array(this.cfg.senseSight ? PITCH_RAYS.length : 0),
+      inp: new Float32Array(n + extra),
     };
+  }
+
+  // How far the road surface is actually visible from here, plus the pitched
+  // gazes. The flat edge rays below still measure the kerbs; they cannot see
+  // a crest. These can.
+  readSight(car) {
+    const cfg = this.cfg;
+    const raw = this.horizon ? this.horizon[car.seg] : cfg.sensorRange;
+    car.sight = Math.min(cfg.sensorRange, raw || cfg.sensorRange);
+    car.crest = this.crestAhead ? this.crestAhead[car.seg] : 0;
+    if (!cfg.senseSight) return;
+    if (car.pitchRays.length !== PITCH_RAYS.length) car.pitchRays = new Float32Array(PITCH_RAYS.length);
+    car.pitchRays.set(castPitchRays(this.track, car.seg, car.x, car.z, car.h, cfg.sensorRange, car.sight));
   }
 
   // Cast distance rays from the car to the road edges -> network inputs
   sense(car) {
     const cfg = this.cfg, T = this.track, N = T.n;
+    this.readSight(car);
     const n = car.rays.length, range = cfg.sensorRange;
     const half = (N >> 1) - 1;
     const fwd = Math.min(half, Math.ceil(range / T.segLen) + 4);
@@ -581,10 +621,18 @@ export class Sim {
 
     // friction circle: what is spent on drive/brake is not available for cornering
     const capF = c.grip * Wf, capR = c.grip * 1.06 * Wr;
-    // handbrake: brakes the rear wheels only, and ABS cannot save you. Pull it
-    // hard enough and the rears lock, lose their sideways grip, and the tail steps out.
+    // Handbrake: locks the rear brakes. Drive through that axle is wasted against
+    // the brake, the rears stop pushing, and once they lock they lose sideways
+    // grip. ABS does not release a handbrake. Holding it on is just dragging a
+    // locked rear down the road.
     let yank = false;
-    if (car.hand > 0 && car.vx > 0.2) { Fxr -= car.hand * 1.2 * capR; yank = Fxr < -capR * 0.96; }
+    if (car.hand > 0.12 && car.vx > 0.3) {
+      // Even a modest pull is enough to lock the axle. A light drag used to be
+      // free stability — the rear still pushed, so evolution just left it on.
+      const lock = car.hand > 1 ? 1 : car.hand;
+      Fxr = Math.min(0, Fxr) * (1 - lock) - (0.9 + 0.45 * lock) * capR;
+      yank = true;
+    }
     let latF, latR, lim = capF * 0.96;
     car.slip = false;
     if (Fxf > lim || Fxf < -lim) {
@@ -746,6 +794,21 @@ export class Sim {
     car.side = offX * T.nx[i] + offZ * T.nz[i];
     car.grade = T.slope[i] * along;
     car.pitch = Math.atan(car.grade);
+    car.vyUp = dt > 0 ? (car.y - (car._y ?? car.y)) / dt : 0;
+    car._y = car.y;
+    // Speed the brakes could still erase inside the visible road. Above that,
+    // the metres are blind: the driver is going faster than the road they can see.
+    const vSafe = sightSpeed(cfg, car.sight);
+    car.vSafe = vSafe;
+    if (car.time > 1.2 && car.v > vSafe * 1.05) car.blindSum += Math.min(1.5, (car.v - vSafe) / vSafe) * dt;
+    if (car.sight < 34) car.blindHold = 1.2;
+    else car.blindHold = Math.max(0, car.blindHold - dt);
+    // A pulled lever while the car is hardly rotating is unused. A real flick
+    // shows up as yaw, and that part is not charged.
+    if (car.hand > 0.12) {
+      car.handSum += car.hand * dt;
+      if (Math.abs(car.r) < 0.5 && Math.abs(car.ar) < 0.2) car.handIdle += car.hand * dt;
+    }
     // Place on the road is measured from the fastest-lap racing line, not the
     // centreline. Positive lineOff = left of that line. lineYaw = how far the
     // line's direction sits to the left of the nose.
@@ -769,7 +832,9 @@ export class Sim {
     const p = o[1], pedal = p > 0.1 ? (p - 0.1) / 0.9 : p < -0.1 ? (p + 0.1) / 0.9 : 0;
     let k = 2, hand = 0;
     if (cfg.gearbox === 'Manual' && k < o.length) { const g = o[k++]; if (g > 0.5) this.shift(car, 1); else if (g < -0.5) this.shift(car, -1); }
-    if (cfg.handbrake && k < o.length) { const h = o[k++]; if (h > 0.3) hand = (h - 0.3) / 0.7; } // released unless pulled on purpose
+    // tanh(0) is the resting output. 0.62 keeps that, and ordinary noise, released.
+    // The lever only moves when the brain clearly asks for it.
+    if (cfg.handbrake && k < o.length) { const h = o[k++]; if (h > HAND_ON) hand = (h - HAND_ON) / (1 - HAND_ON); }
     // speed-sensitive steering: the same wheel input turns the tyres less at speed
     this.move(car, cfg.steerAssist ? o[0] / (1 + car.v / 16) : o[0], pedal, DT, hand);
     car.time += DT;
@@ -792,12 +857,19 @@ export class Sim {
   //  - finishing adds a full extra race distance, so finishers always beat non-finishers
   //    and among finishers the quickest time wins
   //  - manual gearbox: time in the right gear multiplies the score up, the wrong gear down
+  //  - going faster than the visible road allows multiplies the score down
+  //  - holding the handbrake while not actually sliding multiplies it down a little
   //  - optional: points for drifting
   fitness(car) {
     const cfg = this.cfg, dist = Math.max(0, car.prog) * this.track.segLen;
     const speed = Math.max(0.2, 1 + cfg.speedWeight * (Math.min(1.6, this.pace(car)) - 0.5));
     const gear = cfg.gearbox === 'Manual' ? Math.max(0.1, 1 + cfg.gearWeight * this.gearScore(car)) : 1;
-    return (dist * speed + (car.finished ? dist : 0)) * gear + cfg.driftWeight * car.drift;
+    const t = Math.max(car.time, 0.01);
+    // The penalty is part of the sense: with the view switched off there is nothing
+    // to be careful about, and the old score comes back.
+    const sight = cfg.senseSight ? Math.max(0.4, 1 - cfg.sightWeight * (car.blindSum / t)) : 1;
+    const hand = cfg.handbrake ? Math.max(0.45, 1 - cfg.handWeight * (car.handIdle / t)) : 1;
+    return (dist * speed + (car.finished ? dist : 0)) * gear * sight * hand + cfg.driftWeight * car.drift;
   }
 
   // Average right-gear score over the run so far: +1 always in the best gear, -1 always useless.
@@ -886,6 +958,11 @@ export class Sim {
       bestLap: this.records.bestLap,
       why: ranked[0].why,
       topKmh: ranked.reduce((m, c) => Math.max(m, c.topSpeed || 0), 0) * 3.6,
+      hand: ranked[0].time > 0 ? ranked[0].handSum / ranked[0].time : 0,
+      handIdle: ranked[0].time > 0 ? ranked[0].handIdle / ranked[0].time : 0,
+      blind: ranked[0].time > 0 ? ranked[0].blindSum / ranked[0].time : 0,
+      crashes: ranked.filter((c) => c.why === 'crashed').length,
+      crest: ranked.filter((c) => c.why === 'crashed' && c.blindHold > 0).length,
     };
     this.history.push(stats);
     this.records.bestFitness = Math.max(this.records.bestFitness, stats.best);

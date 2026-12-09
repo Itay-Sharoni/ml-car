@@ -73,7 +73,7 @@ The engine is a 2.0-litre shape scaled to 155 hp. Torque peaks near 4200 rpm, po
 
 | | |
 | --- | --- |
-| Handbrake | As hard as the brain likes. Rear wheels only, no ABS: pull hard and the rears lock and the tail steps out. |
+| Handbrake | Locks the rear brakes and kills rear drive. ABS does not release it, so the wheels lock, the tail can step out, and the car slows down. The brain's output has to clearly ask (above 0.62); a resting output leaves the lever down. Holding it while the car is not sliding costs fitness. |
 
 ## What the driver senses
 
@@ -86,6 +86,7 @@ Each sense can be switched on or off under "Driver's senses". The "What the driv
 | G-forces | accelerating/braking g, cornering g, vertical g (light over crests, heavy in dips) |
 | Gear & revs | gear, engine rpm (full strength — the tachometer is not quieted) |
 | Depth: hills | slope under the car, rise or fall of the road over the next 40 m and 100 m |
+| Sight: crests | how far the road surface stays visible, the car's pitch, vertical speed, whether a crest is coming, and five rays pitched up and down from the nose |
 | Depth: bends ahead | which way the road points 40 m and 100 m ahead of the nose |
 | Place on the road | distance left or right of the fastest-lap racing line, and the angle to that line |
 | Tyre feel | front and rear tyre slip angle |
@@ -93,7 +94,9 @@ Each sense can be switched on or off under "Driver's senses". The "What the driv
 
 On by default: all of them. The racing line is computed when the road is built (a line pulled tight inside the tarmac, so it enters a corner from the outside, clips the apex and exits wide). The gold line on the track map is that path. "Place on the road" is the car's offset and heading relative to it, not relative to the centre of the road.
 
-Speed and the tachometer are fed in at full strength. Every other sense is quieter (the "Sense strength" slider, 35% by default), because each extra input is a connection a mutation can break.
+The flat edge rays look through a hill. Sight is separate: from hood height, how far the road stays in view before the slope falls away over a brow or a nearer crest blocks the line of sight. On the default road that distance drops to about 30 m on a blind crest and stays the full sensor range on an open straight. Five pitched rays are drawn with the edge rays, in a cooler colour. A short one has met the road, or stopped where the crest hides the rest. The brain reads the distance, its own pitch, its vertical speed and whether a crest is coming — the rays are the picture of that, not nine extra neurons. Feeding every ray in as its own input made the brain large enough that learning often failed to finish a lap.
+
+Speed, the tachometer and the sight distance are fed in at full strength. Every other sense is quieter (the "Sense strength" slider, 35% by default), because each extra input is a connection a mutation can break.
 
 ## Scoring: racing the clock
 
@@ -104,6 +107,8 @@ Every circuit has a **par time**: what an ideal driver would do following the ce
 - **Finishing adds a full extra race distance**, so finishers always outrank non-finishers, and among finishers the quickest time wins.
 - **Too slow means out.** Cars that fall behind the "Minimum pace" (65% of par by default) are eliminated. 1st gear tops out near 60 km/h, which is only about 62% of par on the default road, so a car that never shifts cannot survive the pace check.
 - **The right gear counts** (manual gearbox). The score compares the push of the chosen gear with the push of the best gear at this speed, and squares it: +1 in the best gear, about −0.5 at half the push, −1 when the engine is lugging, stalled, or on the rev limiter. Only a gear close to the best one scores above zero. The average multiplies the whole score ("Gear reward", 0.5 by default). This is what stops evolution parking in 6th: at 80 km/h 6th has about a quarter of 2nd's push, and the score is about −0.9.
+- **Blind speed counts.** The brakes and the tyres set a speed that can still stop inside the visible distance (about 70 km/h when 18 m of road is in view, about 170 km/h when 120 m is). Faster than that, the excess multiplies the score down ("Crest caution", 0.9 by default). The brain is not told to lift; a flat-out crest is simply worth less than the same distance driven at a speed that could stop.
+- **An idle handbrake counts.** Time spent with the lever pulled while the car is not actually rotating multiplies the score down ("Handbrake penalty", 0.85 by default). A short pull that steps the tail out is not charged. A modest pull locks the rear axle, so leaving it on also costs speed.
 - **Drifting can count** if you turn "Drift reward" up. It is off by default.
 
 The UI shows par, the best time, the gap between them, the leader's live pace as a percentage of par, and a chart of the best race time per generation.
@@ -122,6 +127,7 @@ The physics is a dynamic bicycle model, the standard simplified model of a real 
 - the engine is power-limited, with aero drag and downforce
 - a six-speed gearbox: engine torque times gear ratio times final drive, divided by the tyre radius. Wrong gear, real acceleration
 - a stall below 650 rpm in 2nd or higher, cleared only by a restart in 1st
+- a handbrake that locks the rear axle: drive is lost, the wheels lock, sideways grip collapses
 - gravity pulls the car back on climbs and lightens it over crests
 - rear-, front- or all-wheel drive, with optional ABS and traction control
 
@@ -131,7 +137,9 @@ Grip (1.3) and downforce (1.0) are a little friendlier than a stock MX-5. With t
 
 Tuned by headless runs on the default road (about 1.3 km, par about 2:29 for 3 laps). The thing that mattered most was the minimum pace. At 40% of par a car can finish the whole race in 1st, just under the redline, and the gear score calls that perfect — so the population locks onto it and never shifts. 1st tops out near 60 km/h, about 62% of par here, so 65% is just out of its reach and a finisher has to upshift.
 
-With these defaults, `npm test` ran the loop three times. Every population finished between generations 33 and 40, and each champion then finished the solo run. Two champions did the lap in 2nd and 3rd (83% and 93% of the time in 2nd). The third found a fast line and spent most of it in 6th, at an average around 110 km/h, and beat par — 6th still pulls at that speed, which is what an overdrive is for, and the gear score still rates it worse than 3rd. What no longer happens is 6th at a crawl: below 26 km/h it stalls and makes no drive at all, and in the same test an open-loop car that shifts straight to 6th never gets moving.
+With these defaults, three headless runs of 50 generations all finished, and each champion finished the solo run with the handbrake at 0%. Best laps were 42.8 s, 49.9 s and 44.4 s. Three seeds on the previous code, stopped at generation 40, had best laps of 55.0 s, 56.4 s and 45.5 s, and the handbrake was on for 38–58% of all driving time and still climbing. The winning cars' blind-speed score was about 0: they stayed inside the speed they could stop from. Cars that did not are the ones still crashing, and a large share of those crashes happen where the road has just dropped out of sight.
+
+The gearbox behaviour from the previous version is unchanged. 6th at a crawl still stalls, and an open-loop car that shifts straight to 6th never gets moving.
 
 | Setting | Default | Why |
 | --- | --- | --- |
@@ -139,6 +147,8 @@ With these defaults, `npm test` ran the loop three times. Every population finis
 | Elites / selection | 4 / 4 | Keeps the best brains, without the very greedy selection that froze a slow strategy in place. |
 | Mutation | 7% of weights, strength 0.22 | High enough to break a plateau of "just drive in 1st", small enough not to wreck a car that already finishes. |
 | Gear reward | 0.5 | With the squared gear score, half the engine's push is a real penalty. Higher than this and a slow car in the "perfect" low gear can outscore a faster car that is still learning the top of the box. |
+| Crest caution | 0.9 | Speed the car could not stop from, inside the distance of road it can see, multiplies the score down. On this road a blind crest is about 30 m of view, which is about 85 km/h. An open straight stays at the full sensor range, so the same car is free to go fast there. |
+| Handbrake penalty | 0.85 | Time with the lever pulled and the car not rotating. A brief flick that steps the tail out is not charged. Higher, and a population that learns to leave the lever up cannot outscore one that lets go. |
 | Minimum pace | 65% | See above. This is the setting that stops 1st-gear cruise. |
 | Sense strength | 35% | The extra senses (hills, the racing line, tyres, the wheel) are quiet. Gear and rpm are not — a driver who can't read the tachometer can't shift. |
 | Hidden neurons | 10 | One layer of 10. 12 learned no faster and added weights. |
@@ -150,10 +160,12 @@ With these defaults, `npm test` ran the loop three times. Every population finis
 | File | What it does |
 | --- | --- |
 | `src/sim.js` | Car physics, gearbox and stall, senses, fitness, genetic algorithm, champion run (no rendering, runs in Node) |
+| `src/sight.js` | How far the road surface stays visible, and the pitched gaze rays |
 | `src/brain.js` | The neural network |
 | `src/track.js` | Procedural road, hills, and the racing line |
 | `src/world.js` | Three.js scene, terrain, cars, cameras |
 | `src/ui.js` | Control panel, dashboard, telemetry, charts |
 | `src/main.js` | Wiring, the main loop, headless mode, and the browser save |
 | `test/gearbox.mjs` | Gear ratios, lug, stall, restart-in-1st, racing line |
+| `test/sight.mjs` | Crest sight, pitched rays, blind-speed score, handbrake threshold |
 | `test/learn.mjs` | Headless training with a progress line |
